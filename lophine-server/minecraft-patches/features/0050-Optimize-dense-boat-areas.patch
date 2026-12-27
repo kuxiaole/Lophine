@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kuxiaole <122553616+kuxiaole@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:12:00 +0800
+Subject: [PATCH] Optimize dense boat areas
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index dd8a4e445928d93667702dedbd35ab3e0f94f3be..5373bc0f62f118acc984299624c1be7a6e041d70 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -52,6 +52,7 @@ public final class ChunkEntitySlices {
+     private final Reference2ObjectOpenHashMap<Class<? extends Entity>, EntityCollectionBySection> entitiesByClass;
+     private final Reference2ObjectOpenHashMap<EntityType<?>, EntityCollectionBySection> entitiesByType;
+     private final EntityList entities = new EntityList();
++    public final fun.bm.lophine.optimizations.BoatDensity lophine$boatDensity = new fun.bm.lophine.optimizations.BoatDensity(); // Lophine - dense boats
+ 
+     public FullChunkStatus status;
+     public final ChunkData chunkData;
+@@ -260,6 +261,9 @@ public final class ChunkEntitySlices {
+         if (!this.entities.add(entity)) {
+             return false;
+         }
++        if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat) {
++            this.lophine$boatDensity.addBoat(); // Lophine - dense boats
++        }
+         ((ChunkSystemEntity)entity).moonrise$setChunkStatus(this.status);
+         ((ChunkSystemEntity)entity).moonrise$setChunkData(this.chunkData);
+         final int sectionIndex = chunkSection - this.minSection;
+@@ -294,6 +298,9 @@ public final class ChunkEntitySlices {
+         if (!this.entities.remove(entity)) {
+             return false;
+         }
++        if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat) {
++            this.lophine$boatDensity.removeBoat(); // Lophine - dense boats
++        }
+         ((ChunkSystemEntity)entity).moonrise$setChunkStatus(null);
+         ((ChunkSystemEntity)entity).moonrise$setChunkData(null);
+         final int sectionIndex = chunkSection - this.minSection;
+diff --git a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+index 2f8f8fa1bef9f333978b47c2ce729c291bec66fb..f6816aaf990d8fb511ae576e0af6e91c0fe6321c 100644
+--- a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
++++ b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+@@ -497,7 +497,11 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         int y1 = Mth.ceil(box.maxY) + 1;
+         int z0 = Mth.floor(box.minZ) - 1;
+         int z1 = Mth.ceil(box.maxZ) + 1;
+-        VoxelShape boatShape = Shapes.create(box);
++        // Lophine start - dense boats
++        final boolean fastGroundCheck = fun.bm.lophine.optimizations.DenseBoatOptimizations.optimizeFriction(this.level(), this.blockPosition())
++            && !ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isEmpty(box);
++        VoxelShape boatShape = fastGroundCheck ? null : Shapes.create(box);
++        // Lophine end - dense boats
+         float friction = 0.0F;
+         int count = 0;
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+@@ -511,7 +515,11 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+                             blockPos.set(x, y, z);
+                             BlockState blockState = this.level().getBlockState(blockPos);
+                             if (!(blockState.getBlock() instanceof LilyPadBlock)
+-                                && Shapes.joinIsNotEmpty(blockState.getCollisionShape(this.level(), blockPos).move(blockPos), boatShape, BooleanOp.AND)) {
++                                // Lophine start - dense boats
++                                && (fastGroundCheck
++                                    ? fun.bm.lophine.optimizations.DenseBoatOptimizations.intersectsGround(blockState.getCollisionShape(this.level(), blockPos), blockPos, box)
++                                    : Shapes.joinIsNotEmpty(blockState.getCollisionShape(this.level(), blockPos).move(blockPos), boatShape, BooleanOp.AND))) {
++                                // Lophine end - dense boats
+                                 friction += blockState.getBlock().getFriction();
+                                 count++;
+                             }
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index dfb85696affef368d85f93cb0b465abb88267aa1..4cab36a1f9ed7d7efb480e6727da4c35e4989f5b 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -297,7 +297,8 @@ public final class NaturalSpawner {
+ 
+                         // Lophine end - Carpet features
+                         if (level.isLoadedAndInBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn
+-                            if (currentSpawnData == null) {
++                            final boolean selectedHere = currentSpawnData == null; // Lophine - dense boats
++                            if (selectedHere) {
+                                 Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+                                     level, structureManager, generator, mobCategory, level.random, pos
+                                 );
+@@ -310,7 +311,7 @@ public final class NaturalSpawner {
+                             }
+ 
+                             // Paper start - PreCreatureSpawnEvent
+-                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr);
++                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr, selectedHere); // Lophine - dense boats
+                             // Paper start - per player mob count backoff
+                             if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
+                                 level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(pos.getX() >> 4, pos.getZ() >> 4, mobCategory);
+@@ -400,8 +401,11 @@ public final class NaturalSpawner {
+         final ChunkGenerator generator,
+         final MobSpawnSettings.SpawnerData currentSpawnData,
+         final BlockPos.MutableBlockPos pos,
+-        final double nearestPlayerDistanceSqr
++        final double nearestPlayerDistanceSqr,
++        final boolean selectedHere // Lophine - dense boats
+     ) {
++        // Lophine - only the first attempt just selected this entry from mobsAt at this exact position.
++        final boolean alreadySelected = selectedHere && fun.bm.lophine.optimizations.DenseBoatOptimizations.canReuseSpawnCandidate(level, pos);
+         // Paper start - PreCreatureSpawnEvent
+         EntityType<?> type = currentSpawnData.type();
+         com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
+@@ -418,7 +422,7 @@ public final class NaturalSpawner {
+         // Paper end - PreCreatureSpawnEvent
+             && (type.canSpawnFarFromPlayer() || !(nearestPlayerDistanceSqr > type.getCategory().getDespawnDistance() * type.getCategory().getDespawnDistance()))
+             && type.canSummon()
+-            && canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)
++            && (alreadySelected || canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)) // Lophine - dense boats
+             && SpawnPlacements.isSpawnPositionOk(type, level, pos)
+             && SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, pos, level.random)
+             // Lophine start - Carpet features

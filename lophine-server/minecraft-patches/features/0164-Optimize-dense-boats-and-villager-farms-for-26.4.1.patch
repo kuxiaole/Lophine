@@ -1,0 +1,1587 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kuxiaole <122553616+kuxiaole@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 15:53:09 +0800
+Subject: [PATCH] Optimize dense boats and villager farms for 26.4.1
+
+Port V2.6 per-tick pickup, water and support checks, portal statistics, bounded searches and NPC connection safety. Retain Folia ownership and 26.4.1 fluid tracking, collision rules and Carpet callbacks.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 0bbc4b4569404f9cde535b3797ddd0c5d2f75b99..1d20f63b329f304c729ab5e14e5e49b577d8ea67 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -52,6 +52,7 @@ public final class ChunkEntitySlices {
+     private final Reference2ObjectOpenHashMap<Class<? extends Entity>, EntityCollectionBySection> entitiesByClass;
+     private final Reference2ObjectOpenHashMap<EntityType<?>, EntityCollectionBySection> entitiesByType;
+     private final EntityList entities = new EntityList();
++    public final fun.bm.lophine.optimizations.BoatDensity lophine$boatDensity = new fun.bm.lophine.optimizations.BoatDensity(); // Lophine - dense boats
+ 
+     public FullChunkStatus status;
+     public final ChunkData chunkData;
+@@ -261,6 +262,9 @@ public final class ChunkEntitySlices {
+         if (!this.entities.add(entity)) {
+             return false;
+         }
++        if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat) {
++            this.lophine$boatDensity.addBoat(); // Lophine - dense boats
++        }
+         ((ChunkSystemEntity)entity).moonrise$setChunkStatus(this.status);
+         ((ChunkSystemEntity)entity).moonrise$setChunkData(this.chunkData);
+         final int sectionIndex = chunkSection - this.minSection;
+@@ -295,6 +299,9 @@ public final class ChunkEntitySlices {
+         if (!this.entities.remove(entity)) {
+             return false;
+         }
++        if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat) {
++            this.lophine$boatDensity.removeBoat(); // Lophine - dense boats
++        }
+         ((ChunkSystemEntity)entity).moonrise$setChunkStatus(null);
+         ((ChunkSystemEntity)entity).moonrise$setChunkData(null);
+         final int sectionIndex = chunkSection - this.minSection;
+diff --git a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+index 44a0a6eecd1f6da576e86f15ad5e275e26bd9ff2..17da7ecb7b8e2b318af5a74a646624b19d7e57e9 100644
+--- a/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
++++ b/ca/spottedleaf/moonrise/patches/poi_lookup/PoiAccess.java
+@@ -179,13 +179,22 @@ public final class PoiAccess {
+         final int centerZ = sourcePosition.getZ() >> 4;
+         final long centerKey = CoordinateUtils.getChunkSectionKey(centerX, centerY, centerZ);
+ 
+-        final LongArrayFIFOQueue queue = new LongArrayFIFOQueue();
+-        final SectionVisitSet seen = new SectionVisitSet(lowerX, lowerY, lowerZ, upperX, upperY, upperZ, centerX, centerY, centerZ); // Leaf - Optimize PoiAccess visited section tracking
+-        seen.add(centerX, centerY, centerZ, centerKey);
+-        queue.enqueue(centerKey);
++        // Lophine start - bounded portal search, also covers the full 128-block radius
++        final var compact = fun.bm.lophine.optimizations.PoiSectionQueue.borrowPortal(
++            centerX, centerY, centerZ, lowerX, lowerY, lowerZ, upperX, upperY, upperZ);
++        // Only use the shortcut for the actual server manager. Custom storage may
++        // override getOrLoad, and non-loading lookups must stay non-loading.
++        final boolean reuseColumns = load && compact != null && poiStorage.getClass() == PoiManager.class;
++        final LongArrayFIFOQueue queue = compact == null ? new LongArrayFIFOQueue() : null;
++        final SectionVisitSet seen = compact == null ? new SectionVisitSet(lowerX, lowerY, lowerZ, upperX, upperY, upperZ, centerX, centerY, centerZ) : null;
++        if (compact == null) {
++            seen.add(centerX, centerY, centerZ, centerKey);
++            queue.enqueue(centerKey);
++        }
+ 
+-        while (!queue.isEmpty()) {
+-            final long key = queue.dequeueLong();
++        while (compact != null ? compact.hasNext() : !queue.isEmpty()) {
++            final long key = compact != null ? compact.next() : queue.dequeueLong();
++            // Lophine end
+             final int sectionX = CoordinateUtils.getChunkSectionX(key);
+             final int sectionY = CoordinateUtils.getChunkSectionY(key);
+             final int sectionZ = CoordinateUtils.getChunkSectionZ(key);
+@@ -208,8 +217,10 @@ public final class PoiAccess {
+                 continue;
+             }
+ 
+-            // queue all neighbours
+-            for (int dz = -1; dz <= 1; ++dz) {
++            // Lophine - retain the original BFS order, including ties and distance pruning.
++            if (compact != null) {
++                compact.expandPortal(sectionX, sectionY, sectionZ);
++            } else for (int dz = -1; dz <= 1; ++dz) {
+                 for (int dx = -1; dx <= 1; ++dx) {
+                     for (int dy = -1; dy <= 1; ++dy) {
+                         // -1 and 1 have the 1st bit set. so just add up the first bits, and it will tell us how many
+@@ -230,7 +241,9 @@ public final class PoiAccess {
+                 }
+             }
+ 
+-            final Optional<PoiSection> poiSectionOptional = load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
++            final Optional<PoiSection> poiSectionOptional = reuseColumns
++                ? poiStorage.lophine$getPortalSection(sectionX, sectionY, sectionZ, key, compact)
++                : load ? poiStorage.getOrLoad(key) : poiStorage.get(key);
+ 
+             if (poiSectionOptional == null || !poiSectionOptional.isPresent()) {
+                 continue;
+@@ -243,6 +256,8 @@ public final class PoiAccess {
+                 continue;
+             }
+ 
++            // Type and position predicates may run arbitrary code or load chunks.
++            if (reuseColumns) compact.forgetColumns();
+             // now we search the section data
+             for (final Map.Entry<Holder<PoiType>, Set<PoiRecord>> entry : sectionData.entrySet()) {
+                 if (!villagePlaceType.test(entry.getKey())) {
+@@ -287,6 +302,8 @@ public final class PoiAccess {
+             }
+         }
+ 
++        if (compact != null) compact.recycle(); // Lophine - never retain POIs or their positions
++
+         // uh oh! we might have multiple records that match the distance sorting!
+         // we need to re-order our results by the way vanilla would have iterated over them.
+         closestRecords.sort((record1, record2) -> {
+@@ -422,13 +439,19 @@ public final class PoiAccess {
+         final int centerZ = sourcePosition.getZ() >> 4;
+         final long centerKey = CoordinateUtils.getChunkSectionKey(centerX, centerY, centerZ);
+ 
+-        final LongArrayFIFOQueue queue = new LongArrayFIFOQueue();
+-        final SectionVisitSet seen = new SectionVisitSet(lowerX, lowerY, lowerZ, upperX, upperY, upperZ, centerX, centerY, centerZ); // Leaf - Optimize PoiAccess visited section tracking
+-        seen.add(centerX, centerY, centerZ, centerKey);
+-        queue.enqueue(centerKey);
++        // Lophine start - compact bounded POI search
++        final var compact = fun.bm.lophine.optimizations.PoiSectionQueue.borrow(
++            centerX, centerY, centerZ, lowerX, lowerY, lowerZ, upperX, upperY, upperZ);
++        final LongArrayFIFOQueue queue = compact == null ? new LongArrayFIFOQueue() : null;
++        final SectionVisitSet seen = compact == null ? new SectionVisitSet(lowerX, lowerY, lowerZ, upperX, upperY, upperZ, centerX, centerY, centerZ) : null;
++        if (compact == null) {
++            seen.add(centerX, centerY, centerZ, centerKey);
++            queue.enqueue(centerKey);
++        }
+ 
+-        while (!queue.isEmpty()) {
+-            final long key = queue.dequeueLong();
++        while (compact != null ? compact.hasNext() : !queue.isEmpty()) {
++            final long key = compact != null ? compact.next() : queue.dequeueLong();
++            // Lophine end
+             final int sectionX = CoordinateUtils.getChunkSectionX(key);
+             final int sectionY = CoordinateUtils.getChunkSectionY(key);
+             final int sectionZ = CoordinateUtils.getChunkSectionZ(key);
+@@ -452,8 +475,10 @@ public final class PoiAccess {
+                 continue;
+             }
+ 
+-            // queue all neighbours
+-            for (int dz = -1; dz <= 1; ++dz) {
++            // Lophine - preserve distance pruning and the original neighbor order
++            if (compact != null) {
++                compact.expand(sectionX, sectionY, sectionZ);
++            } else for (int dz = -1; dz <= 1; ++dz) {
+                 for (int dx = -1; dx <= 1; ++dx) {
+                     for (int dy = -1; dy <= 1; ++dy) {
+                         // -1 and 1 have the 1st bit set. so just add up the first bits, and it will tell us how many
+@@ -562,6 +587,7 @@ public final class PoiAccess {
+             }
+         }
+ 
++        if (compact != null) compact.recycle(); // Lophine - compact bounded POI search
+         final List<PoiRecord> closestRecordsUnsorted = new ArrayList<>();
+ 
+         // we're done here, so now just flatten the map and sort it.
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 961416b4eb679e7639f1f018b93b8b50dfa86d4f..fb4af312cb3b4a325bc81589cd1ea4e4cdc725ba 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -602,7 +602,12 @@ public final class RegionizedWorldData {
+     }
+ 
+     public void removeConnection(final ServerPlayer player) {
++        // Lophine - native NPCs may retire a connection twice or detach the listener first.
++        if (TickRegionScheduler.getCurrentRegionizedWorldData() != this) {
++            throw new IllegalStateException("Connection removal outside its owning region");
++        }
+         final ServerGamePacketListenerImpl gamePacketListener = player.connection;
++        if (gamePacketListener == null) return;
+         gamePacketListener.resumeFlushing();
+ 
+         this.connections.remove(gamePacketListener.connection);
+diff --git a/net/minecraft/server/commands/JfrCommand.java b/net/minecraft/server/commands/JfrCommand.java
+index b2bb9fee7dc4b17565e196816f942f2c550e0b5d..4cb5610240fdec57b2a0dc1c6fcf5e264fbcdd48 100644
+--- a/net/minecraft/server/commands/JfrCommand.java
++++ b/net/minecraft/server/commands/JfrCommand.java
+@@ -31,11 +31,27 @@ public class JfrCommand {
+         dispatcher.register(
+             Commands.literal("jfr")
+                 .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_OWNERS))
++                .then(Commands.literal("boats").executes(c -> startBoatRecording(c.getSource()))) // Lophine
+                 .then(Commands.literal("start").executes(c -> startJfr(c.getSource())))
+                 .then(Commands.literal("stop").executes(c -> stopJfr(c.getSource())))
+         );
+     }
+ 
++    // Lophine start - fixed-duration local samples, separate from vanilla's JFR session
++    private static int startBoatRecording(final CommandSourceStack source) throws CommandSyntaxException {
++        if (JvmProfiler.INSTANCE.isRunning()) {
++            throw START_FAILED.create();
++        }
++        try {
++            final Path path = fun.bm.lophine.optimizations.BoatRecording.start();
++            source.sendSuccess(() -> Component.literal("Lophine boat sampling started. The recording will be saved after 60 seconds to " + path), false);
++            return Command.SINGLE_SUCCESS;
++        } catch (java.io.IOException | RuntimeException failure) {
++            throw DUMP_FAILED.create(failure.getMessage());
++        }
++    }
++    // Lophine end - fixed-duration local samples
++
+     private static int startJfr(final CommandSourceStack source) throws CommandSyntaxException {
+         Environment env = Environment.from(source.getServer());
+         if (!JvmProfiler.INSTANCE.start(env)) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 9eca30d8fce721e352a1eb7b27019b92c3e35bef..f85f6dd689e88412fb6ed06f99c41d0f154a89bb 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1390,7 +1390,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         public void removePlayer(final ServerPlayer player) {
+             org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
+-            if (this.seenBy.remove(player.connection)) {
++            if (!this.seenBy.isEmpty() && this.seenBy.remove(player.connection)) {
+                 this.serverEntity.removePairing(player);
+                 if (this.seenBy.isEmpty()) {
+                     ChunkMap.this.level.debugSynchronizers().dropEntity(this.entity);
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 5d0337ee30ea6b5db0dc37f036165151fdda88b0..fe110e0f4be86f87c799890c9fc33e8d9485d34e 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -113,7 +113,7 @@ public class ServerEntity {
+         // Paper end - optimise collisions
+         this.entity.updateDataBeforeSync();
+         List<Entity> passengers = this.entity.getPassengers();
+-        if (!passengers.equals(this.lastPassengers)) {
++        if (passengers != this.lastPassengers && !passengers.equals(this.lastPassengers)) {
+             this.synchronizer.sendToTrackingPlayers(new ClientboundSetPassengersPacket(this.entity));
+             // Paper start - Allow riding players
+             if (this.entity instanceof ServerPlayer player) {
+@@ -178,10 +178,9 @@ public class ServerEntity {
+                 } else {
+                     // Paper start - reduce allocation of Vec3 here
+                     Vec3 base = this.positionCodec.base;
+-                    double dx = currentPosition.x - base.x;
+-                    double dy = currentPosition.y - base.y;
+-                    double dz = currentPosition.z - base.z;
+-                    boolean positionChanged = (dx * dx + dy * dy + dz * dz) >= 7.62939453125E-6D;
++                    // Lophine - createMovePacket always sends an absolute position after the delay.
++                    boolean positionChanged = this.teleportDelay <= 400 && currentPosition != base
++                        && currentPosition.distanceToSqr(base) >= 7.62939453125E-6D;
+                     // Paper end - reduce allocation of Vec3 here
+                     boolean shouldSendPosition = positionChanged || this.tickCount % 60 == 0;
+                     packet = this.createMovePacket(position, yRotn, xRotn, shouldSendPosition, shouldSendRotation);
+@@ -318,7 +317,7 @@ public class ServerEntity {
+         this.sendDirtyEntityData();
+         if (newMinecartBehavior.lerpSteps.isEmpty()) {
+             Vec3 movement = this.entity.getDeltaMovement();
+-            double diff = movement.distanceToSqr(this.lastSentMovement);
++            double diff = movement == this.lastSentMovement ? 0.0 : movement.distanceToSqr(this.lastSentMovement);
+             Vec3 currentPosition = this.entity.trackingPosition();
+             boolean positionChanged = this.positionCodec.delta(currentPosition).lengthSqr() >= 7.6293945E-6F;
+             boolean shouldSendPosition = positionChanged || this.tickCount % 60 == 0;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index d951d55c0b024622f0f7d1ffc4044d466d723a20..3dbcb0e88c5499ad6e99024d576e612070910824 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -25,6 +25,7 @@ import java.util.Optional;
+ import java.util.Set;
+ import java.util.UUID;
+ import java.util.concurrent.atomic.AtomicInteger;
++import fun.bm.lophine.optimizations.StationaryBoatSweep; // Lophine
+ import java.util.function.BiConsumer;
+ import java.util.function.BooleanSupplier;
+ import java.util.function.Predicate;
+@@ -1991,7 +1992,11 @@ public abstract class Entity
+                         }
+                     }
+                 } else {
+-                    maxMovementIterations -= this.checkInsideBlocks(movement.from(), movement.to(), effectCollector, visitedBlocks, 16);
++                    // Lophine - an unmoved single segment uses BlockPos.betweenClosed, which emits each block
++                    // exactly once. Still read every block and run both passes, including all plugin callbacks.
++                    final boolean unique = movements.size() == 1 && this instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat boat
++                        && boat.lophine$isStationaryInWater() && movement.from().equals(movement.to()) && visitedBlocks.isEmpty();
++                    maxMovementIterations -= this.checkInsideBlocks(movement.from(), movement.to(), effectCollector, unique ? null : visitedBlocks, 16);
+                 }
+ 
+                 if (maxMovementIterations <= 0) {
+@@ -2007,19 +2012,21 @@ public abstract class Entity
+         final Vec3 from,
+         final Vec3 to,
+         final InsideBlockEffectApplier.StepBasedCollector effectCollector,
+-        final LongSet visitedBlocks,
++        final @Nullable LongSet visitedBlocks,
+         final int maxMovementIterations
+     ) {
+-        AABB deflatedBoundingBoxAtTarget = this.makeBoundingBox(to).deflate(1.0E-5F);
++        AABB hull = this.makeBoundingBox(to);
++        AABB deflatedBoundingBoxAtTarget = hull.deflate(1.0E-5F);
+         boolean movedFar = from.distanceToSqr(to) > Mth.square(0.9999900000002526);
+         boolean debugEntityBlockIntersections = this.level instanceof ServerLevel serverLevel
+             && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
+-        AtomicInteger iterations = new AtomicInteger();
+-        BlockGetter.forEachBlockIntersectedBetween(
+-            from,
+-            to,
+-            deflatedBoundingBoxAtTarget,
+-            (blockIntersection, iteration) -> {
++        // Lophine - only the single, exactly stationary dense water boat segment has a null visited set.
++        if (visitedBlocks == null && !debugEntityBlockIntersections && this.isAlive()
++                && this instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat boat
++                && boat.lophine$collectStationary(hull, effectCollector, this.fluidInteraction)) return 1;
++        final StationaryBoatSweep sweep = visitedBlocks == null ? new StationaryBoatSweep() : null;
++        AtomicInteger iterations = sweep == null ? new AtomicInteger() : null;
++        final BlockGetter.BlockStepVisitor visitor = (blockIntersection, iteration) -> {
+                 if (!this.isAlive()) {
+                     return false;
+                 }
+@@ -2029,11 +2036,12 @@ public abstract class Entity
+                 }
+ 
+                 // Folia start - region threading
+-                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(Entity.this.level, blockIntersection, 16)) {
++                if (sweep != null ? !sweep.owns(Entity.this.level, blockIntersection)
++                        : !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(Entity.this.level, blockIntersection, 16)) {
+                     return false;
+                 }
+                 // Folia end - region threading
+-                iterations.set(iteration);
++                if (iterations != null) iterations.set(iteration);
+                 BlockState state = this.level().getBlockState(blockIntersection);
+                 if (state.isAir()) {
+                     if (debugEntityBlockIntersections) {
+@@ -2044,10 +2052,11 @@ public abstract class Entity
+                 } else {
+                     VoxelShape intersectShape = state.getEntityInsideCollisionShape(this.level(), blockIntersection, this);
+                     boolean insideBlock = intersectShape == Shapes.block()
+-                        || this.collidedWithShapeMovingFrom(from, to, intersectShape.move(new Vec3(blockIntersection)).toAabbs());
++                        || (sweep != null ? StationaryBoatSweep.intersects(this.makeBoundingBox(from), intersectShape, blockIntersection)
++                            : this.collidedWithShapeMovingFrom(from, to, intersectShape.move(new Vec3(blockIntersection)).toAabbs()));
+                     FluidState fluidState = state.getFluidState();
+                     boolean insideFluid = this.collidedWithFluid(fluidState, blockIntersection, from, to);
+-                    if ((insideBlock || insideFluid) && visitedBlocks.add(blockIntersection.asLong())) {
++                    if ((insideBlock || insideFluid) && (visitedBlocks == null || visitedBlocks.add(blockIntersection.asLong()))) {
+                         if (insideBlock) {
+                             try {
+                                 boolean isPrecise = movedFar || deflatedBoundingBoxAtTarget.intersects(blockIntersection);
+@@ -2080,8 +2089,12 @@ public abstract class Entity
+                         return true;
+                     }
+                 }
+-            }
+-        );
++            };
++        if (sweep != null) {
++            StationaryBoatSweep.visit(deflatedBoundingBoxAtTarget, visitor);
++            return 1;
++        }
++        BlockGetter.forEachBlockIntersectedBetween(from, to, deflatedBoundingBoxAtTarget, visitor);
+         return iterations.get() + 1;
+     }
+ 
+@@ -2100,7 +2113,12 @@ public abstract class Entity
+ 
+     public boolean collidedWithFluid(final FluidState fluidState, final BlockPos blockPos, final Vec3 from, final Vec3 to) {
+         AABB fluidAABB = fluidState.getAABB(this.level(), blockPos);
+-        return fluidAABB != null && this.collidedWithShapeMovingFrom(from, to, List.of(fluidAABB));
++        if (fluidAABB == null) return false;
++        if (this instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat boat
++                && boat.lophine$isStationaryInWater() && from.equals(to)) {
++            return StationaryBoatSweep.intersects(this.makeBoundingBox(from), fluidAABB);
++        }
++        return this.collidedWithShapeMovingFrom(from, to, List.of(fluidAABB));
+     }
+ 
+     public boolean collidedWithShapeMovingFrom(final Vec3 from, final Vec3 to, final List<AABB> aabbs) {
+@@ -5198,11 +5216,9 @@ public abstract class Entity
+                 );
+ 
+                 // kick off search for existing portal or creation
+-                destination.portalSearchChunkLoadCoordinator.loadChunksAsync( // Lophine - coalesce portal search area loads
+-                    // add 32 so that the final search for a portal frame doesn't load any chunks
+-                    targetPos, portalSearchRadius + 32,
+-                    // ChunkStatus.EMPTY is supplied by the coordinator
+-                    ca.spottedleaf.concurrentutil.util.Priority.HIGH,
++                // Lophine - share only overlapping-in-time initial loads for mobs, never exits or creation.
++                destination.getPortalForcer().lophine$portalLoads.load(
++                    targetPos, portalSearchRadius + 32, origin.getGameTime(), this instanceof Mob && !this.isVehicle(),
+                     (chunks) -> {
+                         BlockUtil.FoundRectangle portal =
+                             net.minecraft.world.level.block.NetherPortalBlock.findPortalAround(destination, targetPos, destinationBorder, portalSearchRadius);
+@@ -5416,6 +5432,7 @@ public abstract class Entity
+ 
+         ServerLevel.PendingTeleport beforeFindDestination = new ServerLevel.PendingTeleport(passengerTree, initialPosition);
+         originWorld.pushPendingTeleport(beforeFindDestination);
++        if (type == PortalType.NETHER) fun.bm.lophine.optimizations.BoatProfile.portalRequest(this);
+ 
+         ca.spottedleaf.concurrentutil.completable.CallbackCompletable<TeleportTransition> portalInfoCompletable
+             = new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
+@@ -5445,6 +5462,7 @@ public abstract class Entity
+                     Throwable carpetFailure = null;
+                     try {
+                         try {
++                            if (type == PortalType.NETHER) fun.bm.lophine.optimizations.BoatProfile.portalArrival(teleported, destination);
+                             if (info.postTeleportTransition() != null) {
+                                 info.postTeleportTransition().onTransition(teleported);
+                             }
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index b99fd8b26412801ae991ef53ce6a37efa0a9f897..ca2a51642a972c9fede74a3daf9652825f1af1cf 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -38,9 +38,18 @@ public class EntityFluidInteraction {
+         int x1 = Mth.ceil(box.maxX) - 1;
+         int y1 = Mth.ceil(box.maxY) - 1;
+         int z1 = Mth.ceil(box.maxZ) - 1;
+-        if (!hasFluidAndLoaded(entity.level(), x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
++        // Lophine - keep the loaded-area check, per-fluid trackers, camera height and
++        // current accumulation live. Only reuse validated states, surface heights and flow.
++        final boolean stillBoat = entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat boat
++            && boat.lophine$isStationaryInWater();
++        final BlockGetter source = lophine$fluidSource(entity.level(), x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1, stillBoat);
++        if (source == null) {
+             return false;
+         }
++        var water = stillBoat ? ((net.minecraft.world.entity.vehicle.boat.AbstractBoat)entity)
++            .lophine$waterFor(entity.getBoundingBox()) : null;
++        if (water != null && !water.contains(x0, y0, z0, x1, y1, z1)) water = null;
++        if (water != null) ((net.minecraft.world.entity.vehicle.boat.AbstractBoat)entity).lophine$recordWaterUse();
+ 
+         double entityY = entity.getBoundingBox().minY;
+         int eyeBlockX = entity.getBlockX();
+@@ -56,10 +65,12 @@ public class EntityFluidInteraction {
+             for (int y = y0; y <= y1; y++) {
+                 for (int z = z0; z <= z1; z++) {
+                     mutablePos.set(x, y, z);
+-                    FluidState fluidState = level.getFluidState(mutablePos);
++                    FluidState fluidState = water != null ? water.state(mutablePos)
++                        : source == level || entity.level().isInValidBounds(mutablePos)
++                        ? source.getFluidState(mutablePos) : level.getFluidState(mutablePos);
+                     if (!fluidState.isEmpty()) {
+                         double fluidBottom = mutablePos.getY();
+-                        double fluidTop = fluidBottom + fluidState.getHeight(level, mutablePos);
++                        double fluidTop = fluidBottom + (water != null ? water.height(mutablePos) : fluidState.getHeight(level, mutablePos));
+                         if (!(fluidTop < box.minY)) {
+                             Holder<Fluid> fluidType = fluidState.typeHolder();
+                             if (fluidType != lastFluidType) {
+@@ -80,7 +91,7 @@ public class EntityFluidInteraction {
+ 
+                             tracker.height = Math.max(fluidTop - entityY, tracker.height);
+                             if (current != null) {
+-                                Vec3 flow = fluidState.getFlow(level, mutablePos);
++                                Vec3 flow = water != null ? water.flow(level, mutablePos) : fluidState.getFlow(level, mutablePos);
+                                 current.height = Math.max(tracker.height, current.height);
+                                 if (current.height < 0.4) {
+                                     flow = flow.scale(current.height);
+@@ -102,7 +113,8 @@ public class EntityFluidInteraction {
+         return lastFluidType != null;
+     }
+ 
+-    private static boolean hasFluidAndLoaded(final Level level, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1) {
++    private static @Nullable BlockGetter lophine$fluidSource(final Level level, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1, final boolean stillBoat) {
++        BlockGetter source = level;
+         int sectionX0 = SectionPos.blockToSectionCoord(x0);
+         int sectionY0 = SectionPos.blockToSectionCoord(y0);
+         int sectionZ0 = SectionPos.blockToSectionCoord(z0);
+@@ -114,9 +126,9 @@ public class EntityFluidInteraction {
+         for (int chunkZ = sectionZ0; chunkZ <= sectionZ1; chunkZ++) {
+             for (int chunkX = sectionX0; chunkX <= sectionX1; chunkX++) {
+                 ChunkAccess chunk = level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+-                if (chunk == null) {
+-                    return false;
+-                }
++                if (chunk == null) return null;
++                if (stillBoat && sectionX0 == sectionX1 && sectionZ0 == sectionZ1
++                        && chunk instanceof net.minecraft.world.level.chunk.LevelChunk) source = chunk;
+ 
+                 LevelChunkSection[] sections = chunk.getSections();
+ 
+@@ -129,7 +141,7 @@ public class EntityFluidInteraction {
+             }
+         }
+ 
+-        return hasFluid;
++        return hasFluid ? source : null;
+     }
+ 
+     private EntityFluidInteraction.Tracker getOrCreateTrackerFor(final Holder<Fluid> fluidType) {
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index 5ce69c2217fe5b33075c06bef5e2c310aa360bf9..eb43e8e13a4df6149255b0e4193093d233db3480 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -32,6 +32,8 @@ public interface InsideBlockEffectApplier {
+     class StepBasedCollector implements InsideBlockEffectApplier {
+         private static final InsideBlockEffectType[] APPLY_ORDER = InsideBlockEffectType.values();
+         private static final int NO_STEP = -1;
++        // Lophine - EXTINGUISH delegates to Entity.clearFire and consumes no position.
++        private static final Consumer<Entity> LOPHINE_EXTINGUISH = Entity::clearFire;
+         private final Map<InsideBlockEffectType, Consumer<Entity>> effectsInStep = new java.util.EnumMap<>(InsideBlockEffectType.class); // Paper - track position inside effect was triggered on
+         private final Map<InsideBlockEffectType, List<Consumer<Entity>>> beforeEffectsInStep = Util.makeEnumMap(
+             InsideBlockEffectType.class, type -> new ArrayList<>()
+@@ -41,7 +43,9 @@ public interface InsideBlockEffectApplier {
+         );
+         private final List<Consumer<Entity>> finalEffects = new ArrayList<>();
+         private int lastStep = -1;
+-        private boolean hasEffectsInStep; // Lithium - skip empty block effect steps
++        // Lophine - track touched effect types. Empty steps and untouched lists need no work.
++        private int lophine$pendingTypes;
++        private boolean lophine$extinguish;
+ 
+         public void advanceStep(final int step, net.minecraft.core.BlockPos pos) { // Paper - track position inside effect was triggered on
+             this.currentBlockPos = pos; // Paper - track position inside effect was triggered on
+@@ -52,6 +56,15 @@ public interface InsideBlockEffectApplier {
+         }
+ 
+         public void applyAndClear(final Entity entity) {
++            // Lophine - an isolated step of water is the sole pending effect.
++            // Preserve the normal collector if any ordering or callback is involved.
++            if (this.lastStep == 0 && this.finalEffects.isEmpty() && this.lophine$onlyExtinguish()) {
++                this.lophine$pendingTypes = 0;
++                this.lophine$extinguish = false;
++                if (entity.isAlive()) entity.clearFire();
++                this.lastStep = -1;
++                return;
++            }
+             this.flushStep();
+ 
+             for (Consumer<Entity> effect : this.finalEffects) {
+@@ -66,41 +79,64 @@ public interface InsideBlockEffectApplier {
+             this.lastStep = -1;
+         }
+ 
++        private boolean lophine$onlyExtinguish() {
++            return this.lophine$pendingTypes == (1 << InsideBlockEffectType.EXTINGUISH.ordinal()) && this.lophine$extinguish
++                && this.beforeEffectsInStep.get(InsideBlockEffectType.EXTINGUISH).isEmpty()
++                && this.afterEffectsInStep.get(InsideBlockEffectType.EXTINGUISH).isEmpty();
++        }
++
+         private void flushStep() {
+-            if (!this.hasEffectsInStep) { // Lithium - skip empty block effect steps
++            final int pending = this.lophine$pendingTypes;
++            if (pending == 0) return;
++            if (this.lophine$onlyExtinguish()) {
++                this.lophine$pendingTypes = 0;
++                this.finalEffects.add(LOPHINE_EXTINGUISH);
++                this.lophine$extinguish = false;
+                 return;
+             }
++            this.lophine$pendingTypes = 0;
+             for (InsideBlockEffectType type : APPLY_ORDER) {
++                if ((pending & (1 << type.ordinal())) == 0) continue;
+                 List<Consumer<Entity>> beforeEffects = this.beforeEffectsInStep.get(type);
+-                this.finalEffects.addAll(beforeEffects);
+-                beforeEffects.clear();
+-                if (this.effectsInStep.remove(type) instanceof final Consumer<Entity> recordedEffect) { // Paper - track position inside effect was triggered on - better than null check to avoid diff.
++                if (!beforeEffects.isEmpty()) {
++                    this.finalEffects.addAll(beforeEffects);
++                    beforeEffects.clear();
++                }
++                if (type == InsideBlockEffectType.EXTINGUISH && this.lophine$extinguish) {
++                    this.finalEffects.add(LOPHINE_EXTINGUISH);
++                    this.lophine$extinguish = false;
++                } else if (this.effectsInStep.remove(type) instanceof final Consumer<Entity> recordedEffect) { // Paper - track position inside effect was triggered on - better than null check to avoid diff.
+                     this.finalEffects.add(recordedEffect); // Paper - track position inside effect was triggered on
+                 }
+ 
+                 List<Consumer<Entity>> afterEffects = this.afterEffectsInStep.get(type);
+-                this.finalEffects.addAll(afterEffects);
+-                afterEffects.clear();
++                if (!afterEffects.isEmpty()) {
++                    this.finalEffects.addAll(afterEffects);
++                    afterEffects.clear();
++                }
+             }
+-            this.hasEffectsInStep = false; // Lithium - skip empty block effect steps
+         }
+ 
+         @Override
+         public void apply(final InsideBlockEffectType type) {
++            this.lophine$pendingTypes |= 1 << type.ordinal();
++            if (type == InsideBlockEffectType.EXTINGUISH) {
++                this.lophine$extinguish = true;
++                return;
++            }
+             this.effectsInStep.put(type, recorded(type)); // Paper - track position inside effect was triggered on
+-            this.hasEffectsInStep = true; // Lithium - skip empty block effect steps
+         }
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.lophine$pendingTypes |= 1 << type.ordinal();
+             this.beforeEffectsInStep.get(type).add(effect);
+-            this.hasEffectsInStep = true; // Lithium - skip empty block effect steps
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.lophine$pendingTypes |= 1 << type.ordinal();
+             this.afterEffectsInStep.get(type).add(effect);
+-            this.hasEffectsInStep = true; // Lithium - skip empty block effect steps
+         }
+ 
+         // Paper start - track position inside effect was triggered on
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 1dcd4d6e47e8504d69691bc9bee27990db42175e..2191c52f494e0ef724418088ee66984c8b21ec4c 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -4323,20 +4323,15 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return;
+         }
+         // Paper end - don't run getEntities if we're not going to use its result
+-        List<Entity> pushableEntities = this.level().getPushableEntities(this, this.getBoundingBox());
++        // Lophine start - stop once the collision prefix and cramming threshold are known
++        final int searchLimit = fun.bm.lophine.optimizations.BoundedPushSearch.limit(this.level().paperConfig().collisions.maxEntityCollisions, maxCramming, fun.bm.lophine.config.modules.fixes.VanillaLikeExperienceConfig.enabled.get());
++        List<Entity> pushableEntities = fun.bm.lophine.optimizations.BoundedPushSearch.find(this, searchLimit, false);
++        // Lophine end - bounded push search
+         if (!pushableEntities.isEmpty()) {
+             if (this.level() instanceof ServerLevel serverLevel) {
+                 // Paper - don't run getEntities if we're not going to use its result; moved up
+                 if (maxCramming > 0 && pushableEntities.size() > maxCramming - 1 && this.random.nextInt(4) == 0) {
+-                    int count = 0;
+-
+-                    for (Entity entity : pushableEntities) {
+-                        if (!entity.isPassenger()) {
+-                            count++;
+-                        }
+-                    }
+-
+-                    if (count > maxCramming - 1) {
++                    if (fun.bm.lophine.optimizations.BoundedPushSearch.isCrammed(this, pushableEntities, searchLimit, maxCramming)) { // Lophine - bounded push search
+                         this.hurtServer(serverLevel, this.damageSources().cramming(), 6.0F);
+                     }
+                 }
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 7ab33e9696cf3542c484c55436194f317650948c..51a31866b954688aa778e52f52a41a876be0435e 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -52,6 +52,16 @@ public class Brain<E extends LivingEntity> {
+     // Leaf end - Replace brain maps with optimized collections
+     private Activity defaultActivity = Activity.IDLE;
+     private long lastScheduleUpdate = -9999L;
++    // Lophine start - ordered brain behaviors
++    private fun.bm.lophine.optimizations.@Nullable BrainBehaviorIndex<E> lophine$behaviorIndex;
++
++    private fun.bm.lophine.optimizations.BrainBehaviorIndex<E> lophine$behaviors() {
++        if (this.lophine$behaviorIndex == null) {
++            this.lophine$behaviorIndex = new fun.bm.lophine.optimizations.BrainBehaviorIndex<>(this.availableBehaviorsByPriority);
++        }
++        return this.lophine$behaviorIndex;
++    }
++    // Lophine end
+ 
+     public static <E extends LivingEntity> Brain.Provider<E> provider(final Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
+         return new Brain.Provider<>(ImmutableList.of(), sensorTypes, var0 -> List.of());
+@@ -378,6 +388,7 @@ public class Brain<E extends LivingEntity> {
+     ) {
+         this.behaviorGroups = null; // Leaf - an existing priority can gain a new behavior
+         this.activityRequirements.put(activity, conditions);
++        this.lophine$behaviorIndex = null; // Lophine - registration order may change
+         if (!memoriesToEraseWhenStopped.isEmpty()) {
+             this.activityMemoriesToEraseWhenStopped.put(activity, memoriesToEraseWhenStopped);
+         }
+@@ -399,6 +410,7 @@ public class Brain<E extends LivingEntity> {
+     @VisibleForTesting
+     public void removeAllBehaviors() {
+         this.availableBehaviorsByPriority.clear();
++        this.lophine$behaviorIndex = null; // Lophine
+         this.behaviorGroups = null; // Leaf - invalidate cached behavior groups
+     }
+ 
+@@ -441,6 +453,13 @@ public class Brain<E extends LivingEntity> {
+ 
+     private void startEachNonRunningBehavior(final ServerLevel level, final E body) {
+         long time = level.getGameTime();
++        if (body instanceof net.minecraft.world.entity.npc.villager.Villager villager) {
++            villager.lophine$ironFarm().observe(level, villager, time);
++        }
++        if (fun.bm.lophine.config.modules.optimizations.IronFarmConfig.enabled && fun.bm.lophine.config.modules.optimizations.IronFarmConfig.compactBrain) {
++            this.lophine$behaviors().start(this.activeActivities, level, body, time);
++            return;
++        }
+ 
+         // Leaf start - preserve activity changes made by earlier behaviors in this tick.
+         var groups = this.orderedBehaviors();
+@@ -458,6 +477,10 @@ public class Brain<E extends LivingEntity> {
+ 
+     private void tickEachRunningBehavior(final ServerLevel level, final E body) {
+         long timestamp = level.getGameTime();
++        if (fun.bm.lophine.config.modules.optimizations.IronFarmConfig.enabled && fun.bm.lophine.config.modules.optimizations.IronFarmConfig.compactBrain) {
++            this.lophine$behaviors().tickRunning(level, body, timestamp);
++            return;
++        }
+         // Leaf start - reuse the per-brain snapshot. A reentrant tick needs an independent buffer.
+         if (this.availableBehaviorsByPriority.isEmpty()) return;
+         var running = this.tickBuffer;
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 019a5cbef59465147cbc59e2b8580624cac379e8..6d8049f457bfc0f9e0feffc03e57a5b32f8c4df1 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -57,6 +57,9 @@ public class AcquirePoi {
+         int batchSize = 5;
+         int rate = 20;
+         MutableLong nextScheduledStart = new MutableLong(0L);
++        // Lophine - the HOME search never takes this branch
++        final boolean jobSite = memoryToAcquire == MemoryModuleType.POTENTIAL_JOB_SITE;
++        final boolean farmTarget = jobSite || memoryToAcquire == MemoryModuleType.MEETING_POINT;
+         Long2ObjectMap<AcquirePoi.JitteredLinearRetry> batchCache = new Long2ObjectOpenHashMap<>();
+         OneShot<PathfinderMob> acquirePoi = BehaviorBuilder.create(
+             i -> i.group(i.absent(memoryToAcquire))
+@@ -77,6 +80,11 @@ public class AcquirePoi {
+                             return false;
+                         }
+ 
++                        // Lophine - keep the vanilla timer independent so leaving a cell cancels the extra wait
++                        final var farm = farmTarget && body instanceof net.minecraft.world.entity.npc.villager.Villager villager
++                            ? villager.lophine$ironFarm() : null;
++                        if (farm != null && farm.postpone(jobSite, timestamp)) return false;
++
+                         nextScheduledStart.setValue(timestamp + 20L + random.nextInt(20));
+                         if (level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.enabled() && body.getNavigation().isStuck()) nextScheduledStart.add(level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.intValue()); // Paper - Next stuck check delay config
+                         PoiManager poiManager = level.getPoiManager();
+@@ -106,6 +114,7 @@ public class AcquirePoi {
+                         // Paper end - optimise POI searches
+                         Path path = findPathToPois(body, poiPositions);
+                         if (path != null && path.canReach()) {
++                            if (farm != null) farm.result(jobSite, timestamp, body.getId(), true);
+                             BlockPos targetPos = path.getTarget();
+                             poiManager.getType(targetPos).ifPresent(type -> {
+                                 poiManager.take(poiType, (t, poiPos) -> poiPos.equals(targetPos), targetPos, 1);
+@@ -115,6 +124,7 @@ public class AcquirePoi {
+                                 level.debugSynchronizers().updatePoi(targetPos);
+                             });
+                         } else {
++                            if (farm != null) farm.result(jobSite, timestamp, body.getId(), false);
+                             for (Pair<Holder<PoiType>, BlockPos> p : poiPositions) {
+                                 batchCache.computeIfAbsent(p.getSecond().asLong(), key -> new AcquirePoi.JitteredLinearRetry(random, timestamp));
+                             }
+diff --git a/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java b/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
+index 9bd1f1d2cac58138a3787fcc6b199c2ab0c66abf..9cda5744a16cd6013067b1e3d584d72ced8c710b 100644
+--- a/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
++++ b/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
+@@ -238,11 +238,14 @@ public class VillagerGoalPackages {
+ 
+     public static ImmutableList<Pair<Integer, ? extends BehaviorControl<? super Villager>>> getPanicPackage(final float speedModifier) {
+         float runawaySpeed = speedModifier * 1.5F;
++        // Lophine - iron farms: only gate new destinations. Keep calm-down, damage response and the core panic trigger.
++        final net.minecraft.world.entity.ai.behavior.declarative.Trigger<Villager> retry =
++            (level, villager, time) -> villager.lophine$ironFarm().trigger(level, villager, time);
+         return ImmutableList.of(
+             Pair.of(0, VillagerCalmDown.create()),
+-            Pair.of(1, SetWalkTargetAwayFrom.entity(MemoryModuleType.NEAREST_HOSTILE, runawaySpeed, 6, false)),
++            Pair.of(1, BehaviorBuilder.<Villager>sequence(retry, SetWalkTargetAwayFrom.entity(MemoryModuleType.NEAREST_HOSTILE, runawaySpeed, 6, false))),
+             Pair.of(1, SetWalkTargetAwayFrom.entity(MemoryModuleType.HURT_BY_ENTITY, runawaySpeed, 6, false)),
+-            Pair.of(3, VillageBoundRandomStroll.create(runawaySpeed, 2, 2)),
++            Pair.of(3, BehaviorBuilder.<Villager>sequence(retry, VillageBoundRandomStroll.create(runawaySpeed, 2, 2))),
+             getMinimalLookBehavior()
+         );
+     }
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 27019b4e2da283f99c8539d5e6aa9e5bc423cb1e..4f082c946035b6a27f2fa235ed41a2dfbdeccd5d 100644
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -104,6 +104,23 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> im
+         return Optional.empty();
+     }
+ 
++    // Lophine - ownership is stable across a synchronous scan of empty sections.
++    // Never reuse a column across a load, a predicate, a nested search, or another request.
++    public final Optional<PoiSection> lophine$getPortalSection(final int x, final int y, final int z, final long key,
++            final fun.bm.lophine.optimizations.PoiSectionQueue search) {
++        var column = search.loadedColumn(x, z);
++        if (column == null) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, x, z, "Accessing poi chunk off-main");
++            column = this.world.moonrise$getChunkTaskScheduler().chunkHolderManager.getPoiChunkIfLoaded(x, z, true);
++            if (column == null) {
++                search.forgetColumns();
++                return this.getOrLoad(key);
++            }
++            search.rememberColumn(x, z, column);
++        }
++        return column.getSectionForVanilla(y);
++    }
++
+     @Override
+     protected PoiSection getOrCreate(final long pos) {
+         final int chunkX = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkSectionX(pos);
+diff --git a/net/minecraft/world/entity/npc/villager/Villager.java b/net/minecraft/world/entity/npc/villager/Villager.java
+index a0c016cb8c7c067cc948031b6e963e698882950c..293a4739da5b631286201bec2ef69aea3680e93c 100644
+--- a/net/minecraft/world/entity/npc/villager/Villager.java
++++ b/net/minecraft/world/entity/npc/villager/Villager.java
+@@ -253,6 +253,11 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+     private long lastRestockGameTime = 0L;
+     public int numberOfRestocksToday = 0;
+     private long lastRestockCheckDay;
++    private final fun.bm.lophine.optimizations.PanicPathRetry lophine$ironFarmState = new fun.bm.lophine.optimizations.PanicPathRetry();
++
++    public fun.bm.lophine.optimizations.PanicPathRetry lophine$ironFarm() {
++        return this.lophine$ironFarmState;
++    }
+     private static final Brain.Provider<Villager> BRAIN_PROVIDER = Brain.provider(
+         List.of(
+             SensorType.NEAREST_LIVING_ENTITIES,
+@@ -377,6 +382,7 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+ 
+     public void refreshBrain(final ServerLevel level) {
+         Brain<Villager> oldBrain = this.getBrain();
++        this.lophine$ironFarmState.reset();
+         oldBrain.stopAll(level, this);
+         this.brain = BRAIN_PROVIDER.makeBrain(this, oldBrain.pack());
+         this.registerBrainGoals(this.getBrain());
+@@ -480,6 +486,7 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+ 
+     @Override
+     public InteractionResult mobInteract(final Player player, final InteractionHand hand) {
++        this.lophine$ironFarmState.reset(); // Lophine - release both retry limits on interaction
+         if (this.carpetInteractAi(player, hand)) return InteractionResult.FAIL;
+         if (fun.bm.lophine.carpet.config.modules.GeneralCompatConfig.openVillagerInventory && player.isShiftKeyDown()
+             && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this)) {
+@@ -1112,11 +1119,22 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+                 level.sendParticles(new BlockParticleOption(ParticleTypes.BLOCK_MARKER, Blocks.BARRIER.defaultBlockState()), getX(), getY() + 3, getZ(), 1, 0.1, 0.1, 0.1, 0.0);
+             }
+             List<Villager> nearbyVillagers = level.getEntitiesOfClass(Villager.class, villagerSearchBox);
+-            List<Villager> nearbyVillagersThatWantAGolem = nearbyVillagers.stream()
+-                .filter(villager -> villager.wantsToSpawnGolem(timestamp))
+-                .limit(5L)
+-                .toList();
+-            if (nearbyVillagersThatWantAGolem.size() >= villagersNeededToAgree) {
++            // Lophine start - iron farms: preserve the full list for the success notification below.
++            final boolean enoughVillagers;
++            if (fun.bm.lophine.config.modules.optimizations.IronFarmConfig.enabled) {
++                int agreeing = 0;
++                for (Villager villager : nearbyVillagers) {
++                    if (villager.wantsToSpawnGolem(timestamp) && ++agreeing >= Math.min(5, villagersNeededToAgree)) {
++                        break;
++                    }
++                }
++                enoughVillagers = agreeing >= villagersNeededToAgree;
++            } else {
++                enoughVillagers = nearbyVillagers.stream().filter(villager -> villager.wantsToSpawnGolem(timestamp))
++                    .limit(5L).toList().size() >= villagersNeededToAgree;
++            }
++            if (enoughVillagers) {
++                // Lophine end - iron farms
+                 if (SpawnUtil.trySpawnMob( // Paper - Set Golem Last Seen to stop it from spawning another one - switch to isPresent
+                         EntityTypes.IRON_GOLEM,
+                         EntitySpawnReason.MOB_SUMMONED,
+diff --git a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+index 952e27b3429ff699a08fd40d9ab4e3254495c612..19c3a742ccf69fda8027d75b671505f532c46e15 100644
+--- a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
++++ b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+@@ -1,5 +1,9 @@
+ package net.minecraft.world.entity.vehicle.boat;
+ 
++import fun.bm.lophine.optimizations.BoatProfile; // Lophine
++import fun.bm.lophine.optimizations.StationaryBoatWater; // Lophine
++import fun.bm.lophine.optimizations.BoatPickup; // Lophine
++import fun.bm.lophine.config.modules.optimizations.DenseBoatsConfig; // Lophine
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.function.Supplier;
+@@ -89,6 +93,107 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+     public boolean landBoats = false;
+     private org.bukkit.Location lastLocation;
+     // CraftBukkit end
++    // Lophine start - stationary boats
++    private fun.bm.lophine.optimizations.@Nullable StationaryBoatGround lophine$ground;
++    private boolean lophine$checkSupport;
++    private boolean lophine$stationaryInWater;
++
++    public final boolean lophine$isStationaryInWater() {
++        return this.lophine$stationaryInWater;
++    }
++
++    private boolean lophine$checkStationaryWater() {
++        return (this.status == Status.IN_WATER || this.status == Status.UNDER_WATER || this.status == Status.UNDER_FLOWING_WATER)
++            && !this.noPhysics && !this.isVehicle() && !this.isPassenger() && this.getDeltaMovement().lengthSqr() == 0.0
++            && this.level() instanceof ServerLevel level && !level.getCurrentWorldData().captureTreeGeneration
++            && fun.bm.lophine.optimizations.DenseBoatOptimizations.isDense(level, this.blockPosition());
++    }
++
++    private boolean lophine$inspectGround;
++    private boolean lophine$reusableGround;
++    private @Nullable BoatProfile lophine$profile;
++    private @Nullable StationaryBoatWater lophine$water;
++
++    // Recheck on every entry, including after plugin callbacks and between the two effects passes.
++    public final @Nullable StationaryBoatWater lophine$waterFor(AABB hull) {
++        if (!this.lophine$stationaryInWater || !DenseBoatsConfig.stationaryWater || this.isVehicle() || this.isPassenger()
++                || this.noPhysics || this.getDeltaMovement().lengthSqr() != 0.0
++                || !(this.level() instanceof ServerLevel level) || !StationaryBoatWater.supports(this.getClass())) return null;
++        if (this.lophine$water == null) this.lophine$water = new StationaryBoatWater();
++        if (!this.lophine$water.prepare(level, hull)) return null;
++        return this.lophine$water;
++    }
++
++    public final void lophine$recordWaterUse() {
++        if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.GRID);
++    }
++
++    public final boolean lophine$collectStationary(AABB hull, net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector collector,
++            net.minecraft.world.entity.EntityFluidInteraction interaction) {
++        StationaryBoatWater water = this.lophine$waterFor(hull);
++        if (water == null || !water.collect(collector, interaction)) return false;
++        if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.PASSIVE);
++        return true;
++    }
++
++    private Status lophine$statusForTick() {
++        this.lophine$checkSupport = false;
++        if (this.status != Status.ON_LAND || !this.onGround() || this.noPhysics || this.isVehicle() || this.isPassenger()
++            || this.getDeltaMovement().lengthSqr() != 0.0 || !(this.level() instanceof ServerLevel level)
++            || !fun.bm.lophine.config.modules.optimizations.DenseBoatsConfig.stationaryGround
++            || !fun.bm.lophine.optimizations.DenseBoatOptimizations.optimizeFriction(level, this.blockPosition())
++            || level.getCurrentWorldData().captureTreeGeneration) {
++            this.lophine$ground = null;
++            if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.BYPASS);
++            return this.getStatus();
++        }
++        if (this.lophine$ground == null) {
++            this.lophine$ground = new fun.bm.lophine.optimizations.StationaryBoatGround();
++        }
++        final AABB box = this.getBoundingBox();
++        if (this.lophine$ground.matches(level, box)) {
++            final float friction = this.lophine$ground.friction();
++            if (friction > 0.0F) {
++                this.waterLevel = -Double.MAX_VALUE; // checkInWater on a completely dry hull
++                this.landFriction = friction;
++                this.lophine$checkSupport = true;
++                if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.HIT);
++                return Status.ON_LAND;
++            }
++            if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.UNCACHEABLE);
++            return this.getStatus();
++        }
++        if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.REFRESH);
++        this.lophine$inspectGround = true;
++        this.lophine$reusableGround = false;
++        try {
++            final Status result = this.getStatus();
++            if (result == Status.ON_LAND) {
++                this.lophine$ground.capture(level, box, this.landFriction, this.lophine$reusableGround);
++            }
++            return result;
++        } finally {
++            this.lophine$inspectGround = false;
++        }
++    }
++
++    @Override
++    public Vec3 collide(final Vec3 movement) {
++        if (this.lophine$checkSupport && this.onGround() && !this.isVehicle() && !this.isPassenger()
++            && movement.x == 0.0 && movement.z == 0.0 && movement.y < 0.0) {
++            final BlockPos support = this.mainSupportingBlockPos.orElse(null);
++            if (support != null && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level(), support)) {
++                // Re-read after baseTick. The supporting block may have been changed by a callback.
++                final BlockState state = this.level().getBlockStateIfLoaded(support);
++                if (state != null && fun.bm.lophine.optimizations.StationaryBoatGround.blocksGravity(state, support, this.getBoundingBox(), movement)) {
++                    if (this.lophine$profile != null) this.lophine$profile.count(BoatProfile.SUPPORTED);
++                    return Vec3.ZERO;
++                }
++            }
++        }
++        return super.collide(movement);
++    }
++    // Lophine end - stationary boats
+ 
+     public AbstractBoat(final EntityType<? extends AbstractBoat> type, final Level level, final Supplier<Item> dropItem) {
+         super(type, level);
+@@ -238,8 +343,30 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+ 
+     @Override
+     public void tick() {
++        // Lophine start - ensure a failed boat tick cannot leave a region profiler timer open
++        try (BoatProfile profile = BoatProfile.begin(this.getId(), this.tickCount)) {
++            this.lophine$profile = profile;
++            this.lophine$tick(profile);
++        } finally {
++            this.lophine$profile = null;
++            this.lophine$stationaryInWater = false;
++            this.lophine$checkSupport = false;
++        }
++    }
++
++    private void lophine$tick(final @Nullable BoatProfile profile) {
++        // Lophine end
+         this.oldStatus = this.status;
+-        this.status = this.getStatus();
++        this.status = this.lophine$statusForTick(); // Lophine - stationary boats
++        this.lophine$stationaryInWater = this.lophine$checkStationaryWater();
++        if (!this.lophine$stationaryInWater) this.lophine$water = null;
++        if (profile != null) {
++            if (this.lophine$stationaryInWater) profile.count(BoatProfile.STILL_WATER);
++            if (this.status != Status.ON_LAND && this.status != Status.IN_AIR) profile.count(BoatProfile.WET);
++            if (this.isVehicle()) profile.count(BoatProfile.OCCUPIED);
++            if (this.getDeltaMovement().lengthSqr() != 0.0) profile.count(BoatProfile.MOVING);
++            profile.phase(BoatProfile.BASE);
++        }
+         if (this.status != AbstractBoat.Status.UNDER_WATER && this.status != AbstractBoat.Status.UNDER_FLOWING_WATER) {
+             this.outOfControlTicks = 0.0F;
+         } else {
+@@ -259,6 +386,12 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         }
+ 
+         super.tick();
++        if (profile != null) profile.phase(BoatProfile.MOTION);
++        // Water and buoyancy stay live. The collision shortcut still checks the exact support after baseTick.
++        if (this.lophine$stationaryInWater && fun.bm.lophine.config.modules.optimizations.DenseBoatsConfig.groundFriction
++            && fun.bm.lophine.config.modules.optimizations.DenseBoatsConfig.stationaryGround) {
++            this.lophine$checkSupport = true;
++        }
+         if (this.isLocalInstanceAuthoritative()) {
+             if (!(this.getFirstPassenger() instanceof Player)) {
+                 this.setPaddleState(false, false);
+@@ -281,20 +414,31 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             this.deltaRotation = 0.0F;
+         }
+ 
++        this.lophine$checkSupport = false; // Lophine - stationary boats
++        if (profile != null) profile.phase(BoatProfile.EVENTS);
+         // CraftBukkit start
+-        org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot());
++        // Lophine - keep the pre-update snapshot whenever a listener might observe
++        // it. Always save the post-update location, including for listeners added later.
++        final boolean updates = org.bukkit.event.vehicle.VehicleUpdateEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final boolean moves = updates || org.bukkit.event.vehicle.VehicleMoveEvent.getHandlerList().getRegisteredListeners().length != 0;
++        org.bukkit.Location to = moves ? org.bukkit.craftbukkit.util.CraftLocation.toBukkit(this.position(), this.level(), this.getYRot(), this.getXRot()) : null;
+         org.bukkit.entity.Vehicle vehicle = (org.bukkit.entity.Vehicle) this.getBukkitEntity();
+ 
+-        new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
++        if (updates) new org.bukkit.event.vehicle.VehicleUpdateEvent(vehicle).callEvent();
+ 
+-        if (this.lastLocation != null && !this.lastLocation.equals(to)) {
++        if (to != null && this.lastLocation != null && !this.lastLocation.equals(to)) {
+             org.bukkit.event.vehicle.VehicleMoveEvent event = new org.bukkit.event.vehicle.VehicleMoveEvent(vehicle, this.lastLocation, to);
+             this.blockTeleportAsync = true; // Luminol - Prevent teleprotAsync calls during move events
+-            event.callEvent();
+-            this.blockTeleportAsync = false; // Luminol - Prevent teleprotAsync calls during move events
++            try {
++                event.callEvent();
++            } finally {
++                this.blockTeleportAsync = false;
++            }
+         }
+-        this.lastLocation = vehicle.getLocation();
++        // A location passed to a move listener must never be mutated later.
++        this.lastLocation = !moves && this.lastLocation != null ? vehicle.getLocation(this.lastLocation) : vehicle.getLocation();
+         // CraftBukkit end
++        if (profile != null) profile.phase(BoatProfile.EFFECTS);
+         this.applyEffectsFromBlocks();
+         this.applyEffectsFromBlocks(List.of(new Entity.Movement(this.oldPosition(), this.position())), false);
+         this.tickBubbleColumn();
+@@ -329,7 +473,30 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         }
+ 
+-        List<Entity> entities = this.level().getEntities(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F), EntitySelector.pushableBy(this));
++        if (profile != null) profile.phase(BoatProfile.PICKUP);
++        this.lophine$pickupAndPush(); // Lophine - always execute, including on every fast path.
++    }
++
++    private @Nullable BoatPickup lophine$pickup;
++
++    private void lophine$pickupAndPush() {
++        if (this.lophine$stationaryInWater && DenseBoatsConfig.reusePickupQuery && this.level() instanceof ServerLevel level) {
++            BoatPickup pickup = this.lophine$pickup;
++            if (pickup == null) this.lophine$pickup = pickup = new BoatPickup();
++            if (!pickup.busy()) {
++                try {
++                    this.lophine$processPickup(pickup.find(level, this));
++                } finally {
++                    pickup.release();
++                }
++                return;
++            }
++        }
++        // Moving boats and nested callbacks always receive their own fresh list.
++        this.lophine$processPickup(this.level().getEntities(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F), EntitySelector.pushableBy(this)));
++    }
++
++    private void lophine$processPickup(List<Entity> entities) {
+         if (!entities.isEmpty()) {
+             boolean addNewPassengers = !this.level().isClientSide() && !(this.getControllingPassenger() instanceof Player);
+ 
+@@ -341,7 +508,7 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+                         && this.hasEnoughSpaceFor(entity)
+                         && entity instanceof LivingEntity
+                         && !entity.is(EntityTypeTags.CANNOT_BE_PUSHED_ONTO_BOATS)) {
+-                        entity.startRiding(this);
++                        BoatProfile.tryMount(this, entity);
+                     } else {
+                         this.push(entity);
+                     }
+@@ -459,11 +626,18 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+     }
+ 
+     public AbstractBoat.Status getStatus() {
+-        AbstractBoat.Status waterStatus = this.isUnderwater();
++        // Lophine - if both tests cover exactly the same single layer, read each
++        // live fluid once. Flowing water still wins over sources and surface contact.
++        final AABB hull = this.getBoundingBox();
++        final boolean sameLayer = Mth.floor(hull.minY) + 1 == Mth.ceil(hull.maxY + 0.001);
++        // The first wet tick always scans normally. Revalidate the last wet tick's grid.
++        StationaryBoatWater water = this.lophine$water != null && DenseBoatsConfig.stationaryWater && this.lophine$checkStationaryWater()
++            && this.lophine$water.prepare((ServerLevel)this.level(), hull) ? this.lophine$water : null;
++        AbstractBoat.Status waterStatus = this.lophine$scanWater(hull, sameLayer, water);
+         if (waterStatus != null) {
+-            this.waterLevel = this.getBoundingBox().maxY;
++            if (waterStatus != Status.IN_WATER) this.waterLevel = hull.maxY;
+             return waterStatus;
+-        } else if (this.checkInWater()) {
++        } else if (!sameLayer && this.checkInWater(water)) {
+             return AbstractBoat.Status.IN_WATER;
+         } else {
+             float friction = this.getGroundFriction();
+@@ -521,7 +695,14 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         int y1 = Mth.ceil(box.maxY) + 1;
+         int z0 = Mth.floor(box.minZ) - 1;
+         int z1 = Mth.ceil(box.maxZ) + 1;
+-        VoxelShape boatShape = Shapes.create(box);
++        // Lophine start - dense boats
++        final boolean fastGroundCheck = fun.bm.lophine.optimizations.DenseBoatOptimizations.optimizeFriction(this.level(), this.blockPosition())
++            && !ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isEmpty(box);
++        VoxelShape boatShape = fastGroundCheck ? null : Shapes.create(box);
++        // Only the inner columns include every Y. Never assume an unobserved top fluid layer is dry.
++        boolean reusable = this.lophine$inspectGround && Mth.ceil(bb.maxY + 0.001) <= y1;
++        final int hullBottom = Mth.floor(bb.minY);
++        // Lophine end - dense boats
+         float friction = 0.0F;
+         int count = 0;
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+@@ -534,8 +715,16 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+                         if (edges <= 0 || y != y0 && y != y1 - 1) {
+                             blockPos.set(x, y, z);
+                             BlockState blockState = this.level().getBlockState(blockPos);
++                            if (reusable && (!blockState.moonrise$hasCache()
++                                || (edges == 0 && y >= hullBottom && !blockState.getFluidState().isEmpty()))) {
++                                reusable = false;
++                            }
+                             if (!(blockState.getBlock() instanceof LilyPadBlock)
+-                                && Shapes.joinIsNotEmpty(blockState.getCollisionShape(this.level(), blockPos).move(blockPos), boatShape, BooleanOp.AND)) {
++                                // Lophine start - dense boats
++                                && (fastGroundCheck
++                                    ? fun.bm.lophine.optimizations.DenseBoatOptimizations.intersectsGround(blockState.getCollisionShape(this.level(), blockPos), blockPos, box)
++                                    : Shapes.joinIsNotEmpty(blockState.getCollisionShape(this.level(), blockPos).move(blockPos), boatShape, BooleanOp.AND))) {
++                                // Lophine end - dense boats
+                                 friction += blockState.getBlock().getFriction();
+                                 count++;
+                             }
+@@ -545,10 +734,11 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         }
+ 
++        if (this.lophine$inspectGround) this.lophine$reusableGround = reusable;
+         return friction / count;
+     }
+ 
+-    private boolean checkInWater() {
++    private boolean checkInWater(@Nullable StationaryBoatWater water) {
+         AABB bb = this.getBoundingBox();
+         int minX = Mth.floor(bb.minX);
+         int maxX = Mth.ceil(bb.maxX);
+@@ -564,9 +754,9 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             for (int y = minY; y < maxY; y++) {
+                 for (int z = minZ; z < maxZ; z++) {
+                     pos.set(x, y, z);
+-                    FluidState fluidState = this.level().getFluidState(pos);
++                    FluidState fluidState = water == null ? this.level().getFluidState(pos) : water.state(pos);
+                     if (fluidState.is(FluidTags.WATER)) {
+-                        float height = y + fluidState.getHeight(this.level(), pos);
++                        float height = y + (water == null ? fluidState.getHeight(this.level(), pos) : water.height(pos));
+                         this.waterLevel = Math.max(height, this.waterLevel);
+                         inWater |= bb.minY < height;
+                     }
+@@ -577,8 +767,7 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         return inWater;
+     }
+ 
+-    private AbstractBoat.@Nullable Status isUnderwater() {
+-        AABB aabb = this.getBoundingBox();
++    private AbstractBoat.@Nullable Status lophine$scanWater(final AABB aabb, final boolean sameLayer, @Nullable StationaryBoatWater water) {
+         double maxY = aabb.maxY + 0.001;
+         int x0 = Mth.floor(aabb.minX);
+         int x1 = Mth.ceil(aabb.maxX);
+@@ -587,25 +776,32 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+         int z0 = Mth.floor(aabb.minZ);
+         int z1 = Mth.ceil(aabb.maxZ);
+         boolean underWater = false;
++        double surface = -Double.MAX_VALUE;
+         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+ 
+         for (int x = x0; x < x1; x++) {
+             for (int y = y0; y < y1; y++) {
+                 for (int z = z0; z < z1; z++) {
+                     pos.set(x, y, z);
+-                    FluidState fluidState = this.level().getFluidState(pos);
+-                    if (fluidState.is(FluidTags.WATER) && maxY < pos.getY() + fluidState.getHeight(this.level(), pos)) {
+-                        if (!fluidState.isSource()) {
+-                            return AbstractBoat.Status.UNDER_FLOWING_WATER;
++                    FluidState fluidState = water == null ? this.level().getFluidState(pos) : water.state(pos);
++                    if (fluidState.is(FluidTags.WATER)) {
++                        float height = y + (water == null ? fluidState.getHeight(this.level(), pos) : water.height(pos));
++                        if (maxY < height) {
++                            if (!fluidState.isSource()) return AbstractBoat.Status.UNDER_FLOWING_WATER;
++                            underWater = true;
+                         }
+-
+-                        underWater = true;
++                        if (sameLayer) surface = Math.max(height, surface);
+                     }
+                 }
+             }
+         }
+ 
+-        return underWater ? AbstractBoat.Status.UNDER_WATER : null;
++        if (underWater) return Status.UNDER_WATER;
++        if (sameLayer) {
++            this.waterLevel = surface;
++            if (aabb.minY < surface) return Status.IN_WATER;
++        }
++        return null;
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index ee32c783257436ff9626e391532c53c00421b3f8..e71d2565e7076053e30d7525b95a177b49f7f49d 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -308,7 +308,8 @@ public final class NaturalSpawner {
+ 
+                         // Lophine end - Carpet features
+                         if (level.isLoadedAndInBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn
+-                            if (currentSpawnData == null) {
++                            final boolean selectedHere = currentSpawnData == null; // Lophine - dense boats
++                            if (selectedHere) {
+                                 Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+                                     level, structureManager, generator, mobCategory, level.random, pos
+                                 );
+@@ -321,7 +322,7 @@ public final class NaturalSpawner {
+                             }
+ 
+                             // Paper start - PreCreatureSpawnEvent
+-                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr);
++                            PreSpawnStatus doSpawning = isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, currentSpawnData, pos, nearestPlayerDistanceSqr, selectedHere); // Lophine - dense boats
+                             // Paper start - per player mob count backoff
+                             if (doSpawning == PreSpawnStatus.ABORT || doSpawning == PreSpawnStatus.CANCELLED) {
+                                 level.getChunkSource().chunkMap.updateFailurePlayerMobTypeMap(pos.getX() >> 4, pos.getZ() >> 4, mobCategory);
+@@ -392,8 +393,10 @@ public final class NaturalSpawner {
+             return false;
+         }
+ 
+-        ChunkPos chunkPos = ChunkPos.containing(pos);
+-        return Objects.equals(chunkPos, chunk.getPos()) || level.canSpawnEntitiesInChunk(chunkPos);
++        // Lophine - most attempts stay inside the source chunk.
++        ChunkPos origin = chunk.getPos();
++        return (origin.x() == pos.getX() >> 4 && origin.z() == pos.getZ() >> 4)
++            || level.canSpawnEntitiesInChunk(ChunkPos.containing(pos));
+     }
+ 
+     // Paper start - PreCreatureSpawnEvent
+@@ -411,25 +414,31 @@ public final class NaturalSpawner {
+         final ChunkGenerator generator,
+         final MobSpawnSettings.SpawnerData currentSpawnData,
+         final BlockPos.MutableBlockPos pos,
+-        final double nearestPlayerDistanceSqr
++        final double nearestPlayerDistanceSqr,
++        final boolean selectedHere // Lophine - dense boats
+     ) {
++        // Lophine - only the first attempt just selected this entry from mobsAt at this exact position.
++        final boolean alreadySelected = selectedHere && fun.bm.lophine.optimizations.DenseBoatOptimizations.canReuseSpawnCandidate(level, pos);
+         // Paper start - PreCreatureSpawnEvent
+         EntityType<?> type = currentSpawnData.type();
+-        com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
+-                org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
+-                org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
+-        );
+-        if (!event.callEvent()) {
+-            if (event.shouldAbortSpawn()) {
+-                return PreSpawnStatus.ABORT;
++        // Lophine - no plugin can cancel an event with an empty handler list.
++        if (com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent event = new com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent(
++                    org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level),
++                    org.bukkit.craftbukkit.entity.CraftEntityType.minecraftToBukkit(type), org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL
++            );
++            if (!event.callEvent()) {
++                if (event.shouldAbortSpawn()) {
++                    return PreSpawnStatus.ABORT;
++                }
++                return PreSpawnStatus.CANCELLED;
+             }
+-            return PreSpawnStatus.CANCELLED;
+         }
+         final boolean success = type.getCategory() != MobCategory.MISC
+         // Paper end - PreCreatureSpawnEvent
+             && (type.canSpawnFarFromPlayer() || !(nearestPlayerDistanceSqr > type.getCategory().getDespawnDistance() * type.getCategory().getDespawnDistance()))
+             && type.canSummon()
+-            && canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)
++            && (alreadySelected || canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)) // Lophine - dense boats
+             && SpawnPlacements.isSpawnPositionOk(type, level, pos)
+             && SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, pos, level.random)
+             // Lophine start - Carpet features
+diff --git a/net/minecraft/world/level/StructureManager.java b/net/minecraft/world/level/StructureManager.java
+index fecc09608e4c47c0e9aae737508da6408685a3b3..6d498062792bdae877eeb7abc931a24a505760f3 100644
+--- a/net/minecraft/world/level/StructureManager.java
++++ b/net/minecraft/world/level/StructureManager.java
+@@ -69,15 +69,17 @@ public class StructureManager {
+     }
+ 
+     public void fillStartsForStructure(final Structure structure, final LongSet referencesForStructure, final Consumer<StructureStart> consumer) {
+-        for (long key : referencesForStructure) {
+-            ChunkPos chunkPos = ChunkPos.unpack(key);
++        // Lophine - preserve the owner check, without boxed keys or temporary ChunkPos objects.
++        for (var iterator = referencesForStructure.iterator(); iterator.hasNext();) {
++            long key = iterator.nextLong();
++            int chunkX = ChunkPos.getX(key), chunkZ = ChunkPos.getZ(key);
+             // Anonymous start - Keep criterion evaluation on the owning region
+             if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() && this.level instanceof net.minecraft.server.level.ServerLevel serverLevel
+-                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, chunkPos)) {
++                && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, chunkX, chunkZ)) {
+                 continue;
+             }
+             // Anonymous end - Keep criterion evaluation on the owning region
+-            StructureStart start = this.getStartForStructure(structure, this.level.getChunk(chunkPos.x(), chunkPos.z(), ChunkStatus.STRUCTURE_STARTS));
++            StructureStart start = this.getStartForStructure(structure, this.level.getChunk(chunkX, chunkZ, ChunkStatus.STRUCTURE_STARTS));
+             if (start != null) {
+                 consumer.accept(start);
+             }
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 8565d507d7e4ddb2847a25ab02a0c5ff8b923098..ae8605f9e150095e6e1fa9e3d09ac0dbda46cdf2 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -1,5 +1,8 @@
+ package net.minecraft.world.level.block.entity;
+ 
++import net.caffeinemc.mods.lithium.common.hopper.InventoryHelper;
++import net.caffeinemc.mods.lithium.common.hopper.LithiumStackList;
++
+ import java.util.List;
+ import java.util.function.BooleanSupplier;
+ import net.minecraft.core.BlockPos;
+@@ -38,6 +41,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     public int cooldownTime = -1;
+     private long tickedGameTime = Long.MIN_VALUE; // Folia - region threading
+     private Direction facing;
++    private boolean lophine$enabled;
++
++    private boolean lophine$isEnabled(BlockState tickState) {
++        // A callback can replace the block while the tick still has its original snapshot.
++        return tickState == this.getBlockState() ? this.lophine$enabled : tickState.getValue(HopperBlock.ENABLED);
++    }
+ 
+     // CraftBukkit start - add fields and methods
+     public List<org.bukkit.entity.HumanEntity> transaction = new java.util.ArrayList<>();
+@@ -96,6 +105,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     public HopperBlockEntity(final BlockPos worldPosition, final BlockState blockState) {
+         super(BlockEntityTypes.HOPPER, worldPosition, blockState);
+         this.facing = blockState.getValue(HopperBlock.FACING);
++        this.lophine$enabled = blockState.getValue(HopperBlock.ENABLED);
+     }
+ 
+     @Override
+@@ -142,6 +152,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         if (me.earthme.luminol.config.modules.optimizations.LeavesSleepingBlockEntityConfig.enabled.get() && this.level != null && !this.level.isClientSide() && blockState.getValue(HopperBlock.FACING) != this.getBlockState().getValue(HopperBlock.FACING)) this.invalidateCachedData(); // Leaves - Lithium Sleeping Block Entity
+         super.setBlockState(blockState);
+         this.facing = blockState.getValue(HopperBlock.FACING);
++        this.lophine$enabled = blockState.getValue(HopperBlock.ENABLED);
+     }
+ 
+     @Override
+@@ -196,6 +207,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         for (int i = 0, len = hopperItems.size(); i < len; ++i) {
+             final ItemStack stack = hopperItems.get(i);
+             if (stack.isEmpty()) {
++                if (!empty) return HOPPER_HAS_ITEMS; // Lophine - a mixed inventory cannot be empty or full
+                 full = false;
+                 continue;
+             }
+@@ -247,7 +259,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         return new fun.bm.lophine.carpet.CarpetHopperCounters.Operations() {
+             public Integer begin() {
+                 if(level.isClientSide() || fun.bm.lophine.carpet.config.modules.GeneralCompatConfig.hopperSuctionDisabled
+-                    || entity.isOnCooldown() || !state.getValue(HopperBlock.ENABLED))return null;
++                    || entity.isOnCooldown() || !entity.lophine$isEnabled(state))return null;
+                 if(fun.bm.lophine.carpet.config.modules.GeneralCompatConfig.hopperXpCounters)fun.bm.lophine.carpet.tis.TisXpCounter.tickHopper(entity);
+                 return getFullState(entity);
+             }
+@@ -263,7 +275,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             public void finish(){
+                 setChanged(level,pos,state);
+                 if(me.earthme.luminol.config.modules.optimizations.LeavesSleepingBlockEntityConfig.enabled.get()&&!entity.isOnCooldown()
+-                    &&!entity.isSleeping()&&!state.getValue(HopperBlock.ENABLED))entity.lithium$startSleeping();
++                    &&!entity.isSleeping()&&!entity.lophine$isEnabled(state))entity.lithium$startSleeping();
+             }
+         };
+     }
+@@ -275,7 +287,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return false;
+         }
+ 
+-        if (!entity.isOnCooldown() && state.getValue(HopperBlock.ENABLED)) {
++        if (!entity.isOnCooldown() && entity.lophine$isEnabled(state)) {
+             if (fun.bm.lophine.carpet.config.modules.GeneralCompatConfig.hopperXpCounters) {
+                 fun.bm.lophine.carpet.tis.TisXpCounter.tickHopper(entity);
+             }
+@@ -300,7 +312,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         if (me.earthme.luminol.config.modules.optimizations.LeavesSleepingBlockEntityConfig.enabled.get()
+             && !entity.isOnCooldown()
+             && !entity.isSleeping()
+-            && !state.getValue(HopperBlock.ENABLED)) {
++            && !entity.lophine$isEnabled(state)) {
+             entity.lithium$startSleeping();
+         }
+         // Leaves end - Lithium Sleeping Block Entity
+@@ -1073,6 +1085,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 || io.papermc.paper.event.inventory.PrepareHopperTransferEvent.getHandlerList().getRegisteredListeners().length == 0);
+     }
+ 
++    // Lophine - re-read the current list every time. Commands and loot generation
++    // can replace it. Keep Lithium's normal upgrade path for unwrapped inventories.
++    private LithiumStackList lophine$stacks() {
++        return this.getInventoryLithium() instanceof LithiumStackList wrapped ? wrapped : InventoryHelper.getLithiumStackList(this);
++    }
++
+     private void checkSleepingConditions() {
+         if (fun.bm.lophine.carpet.tis.TisXpCounter.isCounterHopper(this)) {
+             return;
+@@ -1100,7 +1118,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         boolean listenToItemEntities = false;
+         boolean listenToInsertEntities = false;
+ 
+-        net.caffeinemc.mods.lithium.common.hopper.LithiumStackList thisStackList = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(this);
++        LithiumStackList thisStackList = this.lophine$stacks();
+ 
+         if (this.extractionMode != net.caffeinemc.mods.lithium.common.hopper.HopperCachingState.BlockInventory.BLOCK_STATE && !thisStackList.isFullExact()) {
+             if (this.extractionMode == net.caffeinemc.mods.lithium.common.hopper.HopperCachingState.BlockInventory.REMOVAL_TRACKING_BLOCK_ENTITY) {
+@@ -1657,7 +1675,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             hopperBlockEntity.initCollectItemEntityTracker();
+         }
+ 
+-        long modCount = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(hopperBlockEntity).getModCount();
++        long modCount = hopperBlockEntity.lophine$stacks().getModCount();
+ 
+         if ((hopperBlockEntity.collectItemEntityTrackerWasEmpty || hopperBlockEntity.myModCountAtLastItemCollect == modCount) &&
+             hopperBlockEntity.collectItemEntityTracker.isUnchangedSince(hopperBlockEntity.collectItemEntityAttemptTime)) {
+@@ -1690,7 +1708,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return null;
+         }
+ 
+-        net.caffeinemc.mods.lithium.common.hopper.LithiumStackList hopperStackList = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(hopperBlockEntity);
++        LithiumStackList hopperStackList = hopperBlockEntity.lophine$stacks();
+         if (hopperBlockEntity.insertInventory == insertInventory && hopperStackList.getModCount() == hopperBlockEntity.myModCountAtLastInsert) {
+             if (hopperBlockEntity.insertStackList != null && hopperBlockEntity.insertStackList.getModCount() == hopperBlockEntity.insertStackListModCount) {
+                 if (hopperBlockEntity.lithium$blockedInsert && world.paperConfig().hopper.cooldownWhenFull) {
+@@ -1755,8 +1773,8 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return null; //from inventory is not an optimized inventory, vanilla fallback
+         }
+ 
+-        net.caffeinemc.mods.lithium.common.hopper.LithiumStackList hopperStackList = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(hopperBlockEntity);
+-        net.caffeinemc.mods.lithium.common.hopper.LithiumStackList fromStackList = hopperBlockEntity.extractStackList;
++        LithiumStackList hopperStackList = hopperBlockEntity.lophine$stacks();
++        LithiumStackList fromStackList = hopperBlockEntity.extractStackList;
+ 
+         if (hopperStackList.getModCount() == hopperBlockEntity.myModCountAtLastExtract) {
+             if (fromStackList.getModCount() == hopperBlockEntity.extractStackListModCount) {
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 9528962b4fa3bd5c107f852dc96ec2a945a0c958..7f6622a98fa88a7d84b153efec2aefb2e98f0072 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -829,6 +829,11 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+         }
+ 
+         public boolean isRedstoneConductor(final BlockGetter level, final BlockPos pos) {
++            // Lophine - the default predicate is exactly isCollisionShapeFullBlock.
++            // Do not fold custom predicates or dynamic block shapes.
++            if (this.isRedstoneConductor == Properties.LOPHINE_DEFAULT_CONDUCTOR && this.cache != null) {
++                return this.cache.isCollisionShapeFullBlock;
++            }
+             return this.isRedstoneConductor.test(this.asState(), level, pos);
+         }
+ 
+@@ -1306,7 +1311,8 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+         private boolean replaceable;
+         private BlockBehaviour.StateArgumentPredicate<EntityType<?>> isValidSpawn = (state, level, pos, var3) -> state.isFaceSturdy(level, pos, Direction.UP)
+             && state.getLightEmission() < 14;
+-        private BlockBehaviour.StatePredicate isRedstoneConductor = BlockBehaviour.BlockStateBase::isCollisionShapeFullBlock;
++        private static final BlockBehaviour.StatePredicate LOPHINE_DEFAULT_CONDUCTOR = BlockBehaviour.BlockStateBase::isCollisionShapeFullBlock;
++        private BlockBehaviour.StatePredicate isRedstoneConductor = LOPHINE_DEFAULT_CONDUCTOR;
+         private BlockBehaviour.StatePredicate isSuffocating = (state, level, pos) -> state.is(BlockTags.CAUSES_SUFFOCATION)
+             && state.isCollisionShapeFullBlock(level, pos);
+         private BlockBehaviour.StateArgumentPredicate<AABB> isViewBlocking = (state, level, pos, var4) -> this.isSuffocating.test(state, level, pos);
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 9dd5e8fe3fd131baf51630be63d03461fbd2d130..8a624ea33fb146fb9dc14f54a6a2d3632a843eeb 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -208,6 +208,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     public void recalcBlockCounts() {
+         // One rule snapshot keeps the count and Moonrise coordinate list consistent during a rebuild.
+         this.carpetRenewableDragonEgg = fun.bm.lophine.carpet.config.modules.GeneralCompatConfig.renewableDragonEgg;
++        this.states.lophine$invalidateBoatToken(); // Lophine - bulk block replacement
+         // Paper start - block counting
+         // reset, then recalculate
+         this.nonEmptyBlockCount = (short)0;
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index b55561ece7d848f543cf825e96e9972dda0099d8..3943edcce311e5cefe78914617564a62de7ce0d8 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -25,6 +25,21 @@ import org.jspecify.annotations.Nullable;
+ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
+     private static final int MIN_PALETTE_BITS = 0;
+     public volatile PalettedContainer.Data<T> data; // Paper - optimise collisions - public
++    // Lophine start - stationary boats. Only observed palettes allocate a token.
++    // A token cannot keep the section/world alive. Readers and writers are region owned.
++    private @Nullable Object lophine$boatToken;
++
++    public final Object lophine$boatToken() {
++        if (this.lophine$boatToken == null) {
++            this.lophine$boatToken = new Object();
++        }
++        return this.lophine$boatToken;
++    }
++
++    public final void lophine$invalidateBoatToken() {
++        this.lophine$boatToken = null;
++    }
++    // Lophine end - stationary boats
+     public final Strategy<T> strategy; // Paper - optimise chunk generation - public
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
+@@ -237,6 +252,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+         final int prev = data.storage.getAndSet(index, paletteIdx);
++        if (prev != paletteIdx) this.lophine$invalidateBoatToken(); // Lophine - stationary boats
+         return readPalette(data, prev);
+         // Paper end - optimise palette reads
+     }
+@@ -258,9 +274,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
++        this.lophine$invalidateBoatToken(); // Lophine - stationary boats
+     }
+ 
+     public void fillUnchecked(final int fromX, final int fromY, final int fromZ, final int toX, final int toY, final int toZ, final T value) {
++        this.lophine$invalidateBoatToken(); // Lophine - bulk edits can change the water grid or support
+         int id = this.data.palette.idFor(value, this);
+ 
+         for (int z = fromZ; z <= toZ; z++) {
+@@ -293,6 +311,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public synchronized void read(final FriendlyByteBuf buffer) { // Paper - synchronize
++        this.lophine$invalidateBoatToken(); // Lophine - stationary boats
+         this.acquire();
+ 
+         try {
+diff --git a/net/minecraft/world/level/portal/PortalForcer.java b/net/minecraft/world/level/portal/PortalForcer.java
+index f0ae08644bc8f657fafae862517d315e27c08043..b91d6f07752021cd1d55a125127012627f0b618f 100644
+--- a/net/minecraft/world/level/portal/PortalForcer.java
++++ b/net/minecraft/world/level/portal/PortalForcer.java
+@@ -33,9 +33,13 @@ public class PortalForcer {
+     private static final int FRAME_BOX_END = 2;
+     private static final int NOTHING_FOUND = -1;
+     private final ServerLevel level;
++    private static final int LOPHINE_PORTAL_POI = ca.spottedleaf.leafprofiler.LProfilerRegistry.GLOBAL_REGISTRY.getOrCreateTimer("Portal POI search");
++
++    public final fun.bm.lophine.optimizations.PortalChunkLoads lophine$portalLoads;
+ 
+     public PortalForcer(final ServerLevel level) {
+         this.level = level;
++        this.lophine$portalLoads = new fun.bm.lophine.optimizations.PortalChunkLoads(level);
+     }
+ 
+     @Deprecated @io.papermc.paper.annotation.DoNotUse // Paper
+@@ -45,6 +49,17 @@ public class PortalForcer {
+     }
+ 
+     public Optional<BlockPos> findClosestPortalPosition(final BlockPos approximateExitPos, final WorldBorder worldBorder, final int radius) {
++        // Lophine - separate portal searches from the other work in Internal Tick Tasks
++        final var profiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler();
++        profiler.startTimer(LOPHINE_PORTAL_POI);
++        try {
++            return this.lophine$findClosestPortalPosition(approximateExitPos, worldBorder, radius);
++        } finally {
++            profiler.stopTimer(LOPHINE_PORTAL_POI);
++        }
++    }
++
++    private Optional<BlockPos> lophine$findClosestPortalPosition(final BlockPos approximateExitPos, final WorldBorder worldBorder, final int radius) {
+         PoiManager poiManager = this.level.getPoiManager();
+         // int radius = toNether ? 16 : 128;
+         // CraftBukkit end
